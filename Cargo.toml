@@ -1,0 +1,19 @@
+[package]
+name = "asusmode"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",     # required: CreateFileW's signature references SECURITY_ATTRIBUTES
+    "Win32_System_IO",
+    "Win32_System_Registry",  # mirror the mode into Armoury Crate's shared keys
+    "Win32_System_Power",     # GetSystemPowerStatus, to pick ThrottleModeOnAC vs OnDC
+    "Win32_UI_WindowsAndMessaging",  # the native status/control window
+    "Win32_Graphics_Gdi",            # CreateFontW for a readable label
+    "Win32_System_LibraryLoader",    # GetModuleHandleW (HINSTANCE)
+    "Win32_System_Console",          # hide our own console when shown as a window
+  ]
+}
