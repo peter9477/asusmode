@@ -21,19 +21,22 @@ use windows_sys::Win32::System::Registry::{
 };
 use std::path::PathBuf;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::CreateFontW;
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateFontW, CreateSolidBrush, FillRect, HBRUSH, HDC, RedrawWindow, SetBkColor,
+};
 use windows_sys::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetConsoleProcessList, GetConsoleWindow, GetStdHandle,
     STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetDlgItem, GetMessageW,
-    GetSystemMetrics, GetWindowRect, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_HIDE, SendMessageW, SetTimer, SetWindowTextW, ShowWindow, TranslateMessage, WM_COMMAND,
-    WM_CREATE, WM_DESTROY, WM_EXITSIZEMOVE, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD,
-    WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetDlgItem,
+    GetMessageW, GetSystemMetrics, GetWindowRect, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage,
+    RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_HIDE, SendMessageW, SetTimer, SetWindowTextW, ShowWindow, TranslateMessage,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
 // Single ATK ACPI control code (from AsusACPI.cs). The ACPI method to invoke
@@ -46,6 +49,12 @@ const DEVS_MAGIC: u32 = 0x5356_4544; // "DEVS"
 
 // Device IDs
 const DEV_THERMAL_POLICY: u32 = 0x0012_0075; // Operating Mode
+
+// Sensor device ids (read via DSTS). Found by `sweep`, verified against ground truth.
+const DEV_CPU_TEMP: u32 = 0x0012_0094; // CPU temperature, value = degrees C
+const DEV_CPU_FAN: u32 = 0x0011_0013; // fan rpm = value * 100
+const DEV_GPU_FAN: u32 = 0x0011_0014;
+const DEV_SYS_FAN: u32 = 0x0011_0031;
 
 // Throttle-thermal-policy values as exposed by ASUS ATK ACPI.
 // NOTE: the UI label "Performance" corresponds to ACPI value 0,
@@ -398,12 +407,173 @@ fn hide_own_console() {
     }
 }
 
+/// Read a DSTS sensor: the low word when the device reports supported, else None.
+fn read_sensor(acpi: &AsusAcpi, id: u32) -> Option<i32> {
+    acpi.device_get(id)
+        .ok()
+        .filter(|v| v & 0x10000 != 0)
+        .map(|v| v & 0xFFFF)
+}
+
+/// Capitalize the first letter for display ("turbo" -> "Turbo").
+fn title_case(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// GPU temperature via NVIDIA NVML (the ASUS ACPI doesn't expose it). NVML is loaded
+/// lazily and the result cached, so a missing/failed NVML isn't retried every refresh.
+mod nvml {
+    use core::ffi::c_void;
+    use std::cell::RefCell;
+    use std::mem::transmute;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    type GetTempFn = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
+
+    struct Nvml {
+        get_temp: GetTempFn,
+        device: *mut c_void,
+    }
+
+    impl Nvml {
+        fn load() -> Option<Nvml> {
+            unsafe {
+                let lib = LoadLibraryW(super::wide("nvml.dll").as_ptr());
+                if lib.is_null() {
+                    return None;
+                }
+                let init: unsafe extern "C" fn() -> i32 =
+                    transmute(GetProcAddress(lib, c"nvmlInit_v2".as_ptr().cast())?);
+                let get_handle: unsafe extern "C" fn(u32, *mut *mut c_void) -> i32 =
+                    transmute(GetProcAddress(lib, c"nvmlDeviceGetHandleByIndex_v2".as_ptr().cast())?);
+                let get_temp: GetTempFn =
+                    transmute(GetProcAddress(lib, c"nvmlDeviceGetTemperature".as_ptr().cast())?);
+                if init() != 0 {
+                    return None;
+                }
+                let mut device: *mut c_void = core::ptr::null_mut();
+                if get_handle(0, &mut device) != 0 {
+                    return None;
+                }
+                Some(Nvml { get_temp, device })
+            }
+        }
+
+        fn temp(&self) -> Option<i32> {
+            unsafe {
+                let mut t = 0u32;
+                // sensor type NVML_TEMPERATURE_GPU = 0
+                if (self.get_temp)(self.device, 0, &mut t) == 0 {
+                    Some(t as i32)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static NVML: RefCell<Option<Option<Nvml>>> = const { RefCell::new(None) };
+    }
+
+    /// GPU temperature in °C, or None (no NVIDIA GPU, NVML missing, or the dGPU is off).
+    pub fn gpu_temp() -> Option<i32> {
+        NVML.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(Nvml::load());
+            }
+            slot.as_ref().unwrap().as_ref().and_then(Nvml::temp)
+        })
+    }
+}
+
 // ---- native window ----------------------------------------------------------------
 
 const WIN_W: i32 = 300;
-const WIN_H: i32 = 196;
+const WIN_H: i32 = 260;
 const SS_CENTER: u32 = 0x0000_0001; // not re-exported by windows-sys
+const SS_ETCHEDVERT: u32 = 0x0000_0011; // etched vertical divider line
 const ID_LABEL: i32 = 100;
+const ID_TEMP: i32 = 101;
+const ID_TEMP_GPU: i32 = 115;
+const ID_TEMPS_HDR: i32 = 110;
+const ID_FANS_HDR: i32 = 111;
+const ID_FAN_CPU: i32 = 112;
+const ID_FAN_GPU: i32 = 113;
+const ID_FAN_SYS: i32 = 114;
+
+// Pass 2: push-like mode buttons (active one stays "pressed") + per-mode background tint.
+const BS_CHECKBOX: u32 = 0x0000_0002;
+const BS_PUSHLIKE: u32 = 0x0000_1000;
+const BM_SETCHECK: u32 = 0x00F1;
+const RDW_INVALIDATE: u32 = 0x0001;
+const RDW_ERASE: u32 = 0x0004;
+const RDW_ALLCHILDREN: u32 = 0x0080;
+
+const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 8) | (b << 16)
+}
+// Subtle tints, indexed by ACPI mode value: 0 = Performance, 1 = Turbo, 2 = Silent.
+const TINTS: [u32; 3] = [
+    rgb(0xE8, 0xF2, 0xE8), // performance: faint green
+    rgb(0xFA, 0xE7, 0xE4), // turbo: faint warm red
+    rgb(0xE8, 0xEF, 0xFA), // silent: faint cool blue
+];
+const TINT_NEUTRAL: u32 = rgb(0xF0, 0xF0, 0xF0);
+
+thread_local! {
+    static CUR_MODE: std::cell::Cell<i32> = const { std::cell::Cell::new(-2) };
+    static BRUSHES: std::cell::RefCell<Option<[isize; 4]>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The shown mode as an ACPI value, or None for windows/manual/unknown.
+fn current_mode_value() -> Option<u32> {
+    match current_mode() {
+        "silent" => Some(MODE_SILENT),
+        "performance" => Some(MODE_PERFORMANCE),
+        "turbo" => Some(MODE_TURBO),
+        _ => None,
+    }
+}
+
+/// The mode last recorded by `refresh_ui`, used by the paint handlers.
+fn cached_mode() -> Option<u32> {
+    let v = CUR_MODE.with(|c| c.get());
+    (v >= 0).then_some(v as u32)
+}
+
+fn tint_color(mode: Option<u32>) -> u32 {
+    match mode {
+        Some(m) if (m as usize) < TINTS.len() => TINTS[m as usize],
+        _ => TINT_NEUTRAL,
+    }
+}
+
+fn tint_brush(mode: Option<u32>) -> HBRUSH {
+    BRUSHES.with(|c| {
+        let mut b = c.borrow_mut();
+        if b.is_none() {
+            unsafe {
+                *b = Some([
+                    CreateSolidBrush(TINTS[0]) as isize,
+                    CreateSolidBrush(TINTS[1]) as isize,
+                    CreateSolidBrush(TINTS[2]) as isize,
+                    CreateSolidBrush(TINT_NEUTRAL) as isize,
+                ]);
+            }
+        }
+        let idx = match mode {
+            Some(m) if (m as usize) < 3 => m as usize,
+            _ => 3,
+        };
+        b.unwrap()[idx] as HBRUSH
+    })
+}
 // Button control IDs double as the mode (+1, so none is 0).
 const ID_SILENT: i32 = MODE_SILENT as i32 + 1;
 const ID_PERFORMANCE: i32 = MODE_PERFORMANCE as i32 + 1;
@@ -483,11 +653,55 @@ unsafe fn make_child(
     }
 }
 
-unsafe fn refresh_label(hwnd: HWND) {
+unsafe fn set_text(hwnd: HWND, id: i32, s: &str) {
     unsafe {
-        let label = GetDlgItem(hwnd, ID_LABEL);
-        let text = wide(current_mode());
-        SetWindowTextW(label, text.as_ptr());
+        let w = wide(s);
+        SetWindowTextW(GetDlgItem(hwnd, id), w.as_ptr());
+    }
+}
+
+unsafe fn refresh_ui(hwnd: HWND) {
+    unsafe {
+        set_text(hwnd, ID_LABEL, &title_case(current_mode()));
+
+        let acpi = AsusAcpi::open().ok();
+        let read = |id: u32| acpi.as_ref().and_then(|a| read_sensor(a, id));
+
+        let temp = |name: &str, o: Option<i32>| match o {
+            Some(t) => format!("{name} {t}\u{00B0}C"),
+            None => format!("{name} --\u{00B0}C"),
+        };
+        set_text(hwnd, ID_TEMP, &temp("CPU", read(DEV_CPU_TEMP)));
+        set_text(hwnd, ID_TEMP_GPU, &temp("GPU", nvml::gpu_temp()));
+
+        let fan = |name: &str, o: Option<i32>| match o {
+            Some(v) => format!("{name} {}", v * 100),
+            None => format!("{name} --"),
+        };
+        set_text(hwnd, ID_FAN_CPU, &fan("CPU", read(DEV_CPU_FAN)));
+        set_text(hwnd, ID_FAN_GPU, &fan("GPU", read(DEV_GPU_FAN)));
+        set_text(hwnd, ID_FAN_SYS, &fan("SYS", read(DEV_SYS_FAN)));
+
+        // Highlight the active mode's button and, on a change, retint the background.
+        let mv = current_mode_value();
+        for &(id, mode) in &[
+            (ID_SILENT, MODE_SILENT),
+            (ID_PERFORMANCE, MODE_PERFORMANCE),
+            (ID_TURBO, MODE_TURBO),
+        ] {
+            let checked = (mv == Some(mode)) as usize;
+            SendMessageW(GetDlgItem(hwnd, id), BM_SETCHECK, checked, 0);
+        }
+        let mvi = mv.map(|m| m as i32).unwrap_or(-1);
+        let changed = CUR_MODE.with(|c| c.replace(mvi) != mvi);
+        if changed {
+            RedrawWindow(
+                hwnd,
+                ptr::null(),
+                ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
+        }
     }
 }
 
@@ -496,29 +710,50 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         match msg {
             WM_CREATE => {
                 let title = make_font(-40, 600);
-                let btn = make_font(-16, 400);
+                let btn = make_font(-18, 500);
+                let hdr = make_font(-13, 600);
+                let temp_font = make_font(-21, 600);
+                let fan_font = make_font(-19, 500);
                 make_child(
-                    hwnd,
-                    "STATIC",
-                    current_mode(),
-                    SS_CENTER,
-                    12,
-                    16,
-                    WIN_W - 36,
-                    56,
-                    ID_LABEL,
-                    title,
+                    hwnd, "STATIC", "", SS_CENTER, 12, 14, WIN_W - 36, 48, ID_LABEL, title,
+                );
+                let bstyle = WS_TABSTOP | BS_PUSHLIKE | BS_CHECKBOX;
+                make_child(
+                    hwnd, "BUTTON", "Silent", bstyle, 10, 68, 84, 42, ID_SILENT, btn,
                 );
                 make_child(
-                    hwnd, "BUTTON", "Silent", WS_TABSTOP, 10, 96, 84, 44, ID_SILENT, btn,
+                    hwnd, "BUTTON", "Perf.", bstyle, 102, 68, 84, 42, ID_PERFORMANCE, btn,
                 );
                 make_child(
-                    hwnd, "BUTTON", "Perf", WS_TABSTOP, 102, 96, 84, 44, ID_PERFORMANCE, btn,
+                    hwnd, "BUTTON", "Turbo", bstyle, 194, 68, 84, 42, ID_TURBO, btn,
+                );
+                // Bottom: Temps (left) | Fans (right), split by an etched divider.
+                make_child(
+                    hwnd, "STATIC", "Temps", SS_CENTER, 8, 120, 132, 18, ID_TEMPS_HDR, hdr,
                 );
                 make_child(
-                    hwnd, "BUTTON", "Turbo", WS_TABSTOP, 194, 96, 84, 44, ID_TURBO, btn,
+                    hwnd, "STATIC", "Fans (rpm)", SS_CENTER, 148, 120, 132, 18, ID_FANS_HDR, hdr,
+                );
+                make_child(
+                    hwnd, "STATIC", "", SS_ETCHEDVERT, 144, 122, 2, 96, 119, hdr,
+                );
+                make_child(
+                    hwnd, "STATIC", "", SS_CENTER, 8, 140, 132, 26, ID_TEMP, temp_font,
+                );
+                make_child(
+                    hwnd, "STATIC", "", SS_CENTER, 8, 166, 132, 26, ID_TEMP_GPU, temp_font,
+                );
+                make_child(
+                    hwnd, "STATIC", "", SS_CENTER, 148, 140, 132, 26, ID_FAN_CPU, fan_font,
+                );
+                make_child(
+                    hwnd, "STATIC", "", SS_CENTER, 148, 166, 132, 26, ID_FAN_GPU, fan_font,
+                );
+                make_child(
+                    hwnd, "STATIC", "", SS_CENTER, 148, 192, 132, 26, ID_FAN_SYS, fan_font,
                 );
                 SetTimer(hwnd, 1, 1000, None);
+                refresh_ui(hwnd);
                 0
             }
             WM_COMMAND => {
@@ -531,13 +766,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 };
                 if let Some(m) = mode {
                     let _ = set_mode(m);
-                    refresh_label(hwnd);
+                    refresh_ui(hwnd);
                 }
                 0
             }
             WM_TIMER => {
-                refresh_label(hwnd);
+                refresh_ui(hwnd);
                 0
+            }
+            WM_ERASEBKGND => {
+                let hdc = wparam as HDC;
+                let mut r: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut r);
+                FillRect(hdc, &r, tint_brush(cached_mode()));
+                1
+            }
+            WM_CTLCOLORSTATIC => {
+                // Blend the static labels into the tinted background.
+                let hdc = wparam as HDC;
+                let mode = cached_mode();
+                SetBkColor(hdc, tint_color(mode));
+                tint_brush(mode) as LRESULT
             }
             WM_EXITSIZEMOVE | WM_DESTROY => {
                 let mut r: RECT = std::mem::zeroed();

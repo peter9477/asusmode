@@ -56,10 +56,12 @@ curl http://HOST:8787/mode/turbo
 
 ### Desktop widget
 
-`asusmode serve` also shows a small always-on window with the current mode and
-Silent / Perf / Turbo buttons. It remembers its on-screen position between runs (and pulls
-itself back on-screen if a saved spot is now off a disconnected monitor). Closing the
-window exits the server.
+`asusmode serve` also shows a small always-on window: the current mode (with a subtle
+per-mode background tint and the active mode's button highlighted), CPU/GPU temperatures,
+and CPU/GPU/system fan speeds. GPU temperature requires an NVIDIA GPU (read via the driver's
+NVML). The window remembers its on-screen position between runs (and pulls itself back
+on-screen if a saved spot is now off a disconnected monitor). Closing the window exits the
+server.
 
 ## Install as a startup service
 

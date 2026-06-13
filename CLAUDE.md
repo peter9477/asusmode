@@ -33,8 +33,12 @@ Debug subcommands for probing the driver (capture their stdout with
 
 - `#![windows_subsystem = "windows"]` so the task never flashes a console; `attach_console()`
   reattaches CLI invocations to the launching terminal (guarded so pipes/redirects survive).
-- Buttons post `WM_COMMAND` with control id `mode + 1`; they call the same `set_mode()` as
-  the HTTP path. A 1 s `WM_TIMER` refreshes the label so hotkey/GUI/curl changes show up.
+- Push-like checkbox buttons (`BS_PUSHLIKE | BS_CHECKBOX`) post `WM_COMMAND` with control id
+  `mode + 1`; they call the same `set_mode()` as the HTTP path, and the active mode's button
+  is shown checked. A 1 s `WM_TIMER` (`refresh_ui`) updates the mode label and the Temps/Fans
+  readouts so hotkey/GUI/curl changes show up.
+- Per-mode background tint via `WM_ERASEBKGND` + `WM_CTLCOLORSTATIC` (brushes cached in a
+  thread-local, keyed by ACPI mode); `refresh_ui` retints on change with `RedrawWindow`.
 - Position persists in `%LOCALAPPDATA%\asusmode\window.pos` (saved on `WM_EXITSIZEMOVE`/
   `WM_DESTROY`, restored and clamped to the virtual desktop).
 - Closing the window exits the process (server included).
@@ -112,24 +116,26 @@ The thermal-policy values do **not** match the labels intuitively:
 When extending to other devices (e.g. CPU fan curves, GPU mode), add a new `DEV_*`
 constant and reuse `device_get`/`device_set` rather than adding new IOCTL plumbing.
 
-### Sensors (read via DSTS `device_get`)
+### Sensors
 
-Found by `sweep` and verified against ground truth on the dev machine — **fan RPM =
-returned low word × 100**:
+Fan speeds and CPU temperature come from ASUS DSTS `device_get` (found by `sweep`, verified
+against Armoury Crate). **Fan RPM = returned low word × 100; CPU temp is degrees C directly
+(low byte).**
 
-| Sensor | device id | example |
-|--------|-----------|---------|
-| CPU fan | `0x00110013` | 24 → 2400 rpm |
-| GPU fan | `0x00110014` | 27 → 2700 rpm |
-| System fan | `0x00110031` | 32 → 3200 rpm |
+| Sensor | device id | encoding |
+|--------|-----------|----------|
+| CPU temp | `0x00120094` | °C |
+| CPU fan | `0x00110013` | rpm = value × 100 |
+| GPU fan | `0x00110014` | rpm = value × 100 |
+| System fan | `0x00110031` | rpm = value × 100 |
 
-CPU **temperature** is *not* exposed in the `0x0011xxxx` DSTS family (the obvious ids return
-`ERROR_INVALID_FUNCTION`, and nothing in the swept range matched the known ~85 °C). TODO:
-read `MSAcpi_ThermalZoneTemperature` via WMI (needs elevation) or sweep other id families.
+**GPU temperature is NOT in the ASUS ACPI** (swept `0x0010`–`0x0014`; nothing matched the
+known value, and `MSAcpi_ThermalZoneTemperature` only reports an ambient zone ~28 °C, not
+the package temp). It comes from NVIDIA instead — the `nvml` module lazily `LoadLibrary`s
+`nvml.dll` and calls `nvmlDeviceGetTemperature`. Keeping NVML initialized can hold the dGPU
+awake; acceptable here (desktop-replacement RTX 4090, always on AC). If it ever matters,
+gate the read on the GPU fan spinning.
 
 ### Planned / not yet built
 
-- UI chrome: subtle per-mode background tint, highlight the active mode's button, larger
-  button text, Title-Case the mode label.
-- CPU temperature readout (source TBD, see above), then a thermometer gauge.
-- Fan-speed readout(s) in the widget using the ids above.
+- Thermometer gauge for the CPU/GPU temps (currently numeric readouts).
