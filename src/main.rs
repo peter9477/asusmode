@@ -680,6 +680,39 @@ fn main() -> io::Result<()> {
             let addr = args.next().unwrap_or_else(|| DEFAULT_ADDR.to_string());
             serve(&addr)
         }
+        Some("raw") => {
+            // Debug: read an arbitrary DSTS device id, for probing sensors.
+            let id = args
+                .next()
+                .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok());
+            let Some(id) = id else {
+                eprintln!("usage: asusmode raw <hexid>");
+                std::process::exit(2);
+            };
+            let v = AsusAcpi::open()?.device_get(id)?;
+            println!("0x{id:08X} -> {v} (0x{v:08X})  low8={}  low16={}", v & 0xFF, v & 0xFFFF);
+            Ok(())
+        }
+        Some("sweep") => {
+            // Debug: scan a range of DSTS device ids, printing those that respond.
+            let start = args
+                .next()
+                .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0x0011_0000);
+            let count = args.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(64);
+            let acpi = AsusAcpi::open()?;
+            for i in 0..count {
+                let id = start + i;
+                if let Ok(v) = acpi.device_get(id) {
+                    println!(
+                        "0x{id:08X} -> {v} (0x{v:08X})  low16={}  supported={}",
+                        v & 0xFFFF,
+                        v & 0x10000 != 0
+                    );
+                }
+            }
+            Ok(())
+        }
         Some(a) => {
             let Some(mode) = parse_mode(a) else {
                 eprintln!("usage: asusmode [silent|performance|turbo] | serve [addr]");

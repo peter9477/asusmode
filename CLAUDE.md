@@ -9,64 +9,35 @@ on ASUS laptops — the same "Silent / Performance / Turbo" tiers exposed by Arm
 It talks directly to the ASUS ATK ACPI driver, so it only runs on Windows and only on
 hardware with that driver present.
 
-## Commands
+## Build / run / install
 
-```
-cargo build --release          # build (this env redirects target/ into %TEMP%)
-cargo run -- <mode>            # set mode: silent | performance | turbo (also: quiet, perf)
-cargo run                      # no arg: print current mode
-cargo run -- serve [addr]      # run the HTTP control server (default 0.0.0.0:8787)
-cargo clippy
-cargo fmt
-```
+See **README.md** for build, CLI usage, the HTTP API, the desktop widget, installing the
+logon task, WSL2 access, and firewall setup. This file covers what you need to work on the
+code, not how to use it.
 
-There are no tests; setting a mode requires the real ATK ACPI device, so behavior is
-verified by running the binary on a supported ASUS machine. Setting a mode also writes
-HKLM (see registry sync below), so **run elevated** to exercise the full path —
-unelevated, the hardware still changes but the registry sync reports `Access is denied`.
+There are no automated tests: setting a mode and reading sensors need the real ATK ACPI
+device, so verify by running on the machine.
 
-### HTTP control server + autostart (for WSL2 / curl control)
+This shell is **medium integrity** while the installed widget runs **elevated** — see
+[[testing-elevated-gui-uipi]]. You can *read* the window but not *drive* it with injected
+messages (UIPI); use an elevated `EnumWindows` helper (`scripts/click-turbo.ps1`) or ask the
+user to click. The registry sync likewise needs elevation (`Access is denied` otherwise; the
+hardware change still happens regardless).
 
-`asusmode serve` runs a tiny dependency-free HTTP server (hand-rolled on `std::net`, in a
-background thread) and shows a small native Win32 window (`run_window`, all raw windows-sys
-FFI — no GUI crate) with the live mode plus Silent/Perf/Turbo buttons. API (GET *or* POST
-sets, so no curl flags are needed):
+Debug subcommands for probing the driver (capture their stdout with
+`Start-Process -RedirectStandardOutput`, since the binary is a GUI-subsystem app):
+- `asusmode raw <hexid>` — one DSTS read.
+- `asusmode sweep <hexstart> <count>` — scan a range, printing ids that respond.
 
-```
-GET /mode          -> current mode (plain text, e.g. "turbo")
-GET /mode/<name>   -> set mode, returns the new mode   (silent|performance|turbo)
-```
+### The window (`serve` / `run_window`, raw windows-sys FFI — no GUI crate)
 
-Window notes:
-- Buttons post `WM_COMMAND`; the control id is `mode + 1` (so no id is 0). They call the
-  same `set_mode()` as the HTTP path. A 1 s `WM_TIMER` refreshes the label, so hotkey/GUI/
-  curl changes show up too.
-- Position is remembered in `%LOCALAPPDATA%\asusmode\window.pos` (saved on `WM_EXITSIZEMOVE`
-  and `WM_DESTROY`), restored on launch and clamped to the virtual desktop so an offscreen
-  saved spot is pulled back into view.
-- The console is hidden **only if we own it** (`GetConsoleProcessList() == 1`, true under
-  Task Scheduler) so running `asusmode serve` from a shell never hides that shell. If no
-  window can be created (headless), it falls back to the in-place console status line.
-- Closing the window exits the whole process (server included). Restart via the task.
-
-It's installed as a **logon scheduled task** (`scripts/install-task.ps1`) running elevated
-(`RunLevel Highest`, so registry sync works and there's no UAC prompt) and interactively
-(so the window is visible). The binary is copied out of the temp build dir to
-`%LOCALAPPDATA%\asusmode\asusmode.exe` — rebuilds must be re-copied there and the task
-restarted (`Stop-ScheduledTask`/`Start-ScheduledTask asusmode`).
-
-WSL2 here uses **NAT** networking (not mirrored), so the server binds `0.0.0.0` and WSL
-reaches the Windows host at the default-gateway IP:
-
-```bash
-WINHOST=$(ip route show default | awk '{print $3}')   # not a fixed IP; changes across reboots
-curl -s http://$WINHOST:8787/mode/turbo
-```
-
-Inbound 8787 is opened by `scripts/firewall.ps1` on **two** layers — the standard Defender
-Firewall *and* the WSL Hyper-V firewall (`New-NetFirewallHyperVRule`, VM-creator id
-`{40E0AC32-...}`); the adapter name `vEthernet (WSL (Hyper-V firewall))` is the tell that
-the Hyper-V layer is active and needs its own rule.
+- `#![windows_subsystem = "windows"]` so the task never flashes a console; `attach_console()`
+  reattaches CLI invocations to the launching terminal (guarded so pipes/redirects survive).
+- Buttons post `WM_COMMAND` with control id `mode + 1`; they call the same `set_mode()` as
+  the HTTP path. A 1 s `WM_TIMER` refreshes the label so hotkey/GUI/curl changes show up.
+- Position persists in `%LOCALAPPDATA%\asusmode\window.pos` (saved on `WM_EXITSIZEMOVE`/
+  `WM_DESTROY`, restored and clamped to the virtual desktop).
+- Closing the window exits the process (server included).
 
 ## Architecture
 
@@ -140,3 +111,25 @@ The thermal-policy values do **not** match the labels intuitively:
 
 When extending to other devices (e.g. CPU fan curves, GPU mode), add a new `DEV_*`
 constant and reuse `device_get`/`device_set` rather than adding new IOCTL plumbing.
+
+### Sensors (read via DSTS `device_get`)
+
+Found by `sweep` and verified against ground truth on the dev machine — **fan RPM =
+returned low word × 100**:
+
+| Sensor | device id | example |
+|--------|-----------|---------|
+| CPU fan | `0x00110013` | 24 → 2400 rpm |
+| GPU fan | `0x00110014` | 27 → 2700 rpm |
+| System fan | `0x00110031` | 32 → 3200 rpm |
+
+CPU **temperature** is *not* exposed in the `0x0011xxxx` DSTS family (the obvious ids return
+`ERROR_INVALID_FUNCTION`, and nothing in the swept range matched the known ~85 °C). TODO:
+read `MSAcpi_ThermalZoneTemperature` via WMI (needs elevation) or sweep other id families.
+
+### Planned / not yet built
+
+- UI chrome: subtle per-mode background tint, highlight the active mode's button, larger
+  button text, Title-Case the mode label.
+- CPU temperature readout (source TBD, see above), then a thermometer gauge.
+- Fan-speed readout(s) in the widget using the ids above.
